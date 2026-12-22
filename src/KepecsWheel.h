@@ -9,6 +9,7 @@
 #include "RTCManager.h"
 #include "Preferences.h"
 #include "Adafruit_MAX1704X.h"
+#include <Adafruit_NeoPixel.h>
 #include "SharedDefs.h"
 
 #define LED_BUILTIN 13 // Built-in LED pin
@@ -17,10 +18,16 @@ extern uint8_t SD_CS;  // Make SD_CS accessible to sketches
 class KepecsWheel
 {
 public:
+    static constexpr float kBatteryTripVolts = 3.60f;
+    static constexpr float kBatteryRecoverVolts = 4.00f;
+    static constexpr int kPowerRetrySleepSeconds = 60;
+    static constexpr int kLowBatteryWarningSleepSeconds = 5;
+
     KepecsWheel(uint8_t wheelType = 2); // Default to DS3231 (type 2)
     bool begin();
     bool logData();
     void sleep(int seconds);
+    void sleepForPowerRetry();
     void adjustRTC(uint32_t timestamp);
     bool shouldSync(int sleepSeconds, int syncMinutes);
     uint32_t getLogCount();
@@ -28,6 +35,8 @@ public:
     uint8_t getSDCSPin() const { return _sdCSPin; } // Getter for SD_CS pin
     float getBatteryVoltage();
     float getBatteryPercent();
+    bool powerSafeForStorage() const { return _powerSafeForStorage; }
+    bool isLowBatteryHold() const { return _lowBatteryHold; }
 
 private:
     const char *CSV_HEADER = "datetime,battery_voltage,count";
@@ -36,8 +45,20 @@ private:
     void resetLogCount();
     void incrementLogCount();
     void updateSDCSPin();
+    void enableI2CPower();
+    bool beginBatteryMonitor();
+    bool sampleBattery();
+    bool isValidBatteryVoltage(float voltage) const;
+    void evaluatePowerGate();
+    void wakeBatteryMonitor();
+    void unmountSD();
+    void flashLowBatteryWarning();
+    void turnOffNeoPixel();
 
-    RTC_DATA_ATTR static uint32_t _logCount; // Persists in RTC memory
+    RTC_DATA_ATTR static uint32_t _logCount;     // Persists in RTC memory
+    RTC_DATA_ATTR static bool _lowBatteryHold;   // Persists across deep sleep
+    RTC_DATA_ATTR static bool _lowBatteryWarning; // Set only by a valid reading at or below the trip voltage
+    Adafruit_NeoPixel _pixel;
     ULPManager _ulp;
     bool _isWakeFromSleep;
     RTCManager _rtc;
@@ -49,6 +70,10 @@ private:
     RTCType _rtcType;
     uint8_t _sdCSPin = 10; // Default to 10, will be updated based on RTC type
     bool _isBatteryMonitorInitialized;
+    bool _powerSafeForStorage = false;
+    bool _batteryReadingValid = false;
+    float _lastBatteryVoltage = NAN;
+    float _lastBatteryPercent = NAN;
 };
 
 #endif // KEPECS_WHEEL_H

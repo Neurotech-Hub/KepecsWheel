@@ -1,8 +1,15 @@
 #include <stdio.h>
+#include <math.h>
+#include <SPI.h>
+#include <esp_sleep.h>
+#include <esp_system.h>
+#include "driver/gpio.h"
 #include "KepecsWheel.h"
 
 // Initialize static members
 RTC_DATA_ATTR uint32_t KepecsWheel::_logCount = 0;
+RTC_DATA_ATTR bool KepecsWheel::_lowBatteryHold = false;
+RTC_DATA_ATTR bool KepecsWheel::_lowBatteryWarning = false;
 uint8_t SD_CS = 10; // Default to 10, will be updated based on RTC type
 
 // I2C address for RTCs
@@ -15,6 +22,14 @@ KepecsWheel::KepecsWheel(uint8_t wheelType)
 {
     // Set RTC type based on wheel type
     _rtcType = (wheelType == 2) ? RTCType::DS3231 : RTCType::PCF8523;
+    _isWakeFromSleep = false;
+    _isRTCInitialized = false;
+    _isSDInitialized = false;
+    allInitialized = false;
+    _isBatteryMonitorInitialized = false;
+    _pixel.updateLength(1);
+    _pixel.updateType(NEO_GRB + NEO_KHZ800);
+    _pixel.setPin(PIN_NEOPIXEL);
 }
 
 void KepecsWheel::updateSDCSPin()
@@ -31,11 +46,161 @@ void KepecsWheel::updateSDCSPin()
     }
 }
 
+void KepecsWheel::enableI2CPower()
+{
+#ifdef I2C_POWER
+    pinMode(I2C_POWER, OUTPUT);
+    digitalWrite(I2C_POWER, HIGH);
+    delay(10);
+#endif
+#ifdef PIN_I2C_POWER
+    pinMode(PIN_I2C_POWER, OUTPUT);
+    digitalWrite(PIN_I2C_POWER, HIGH);
+    delay(10);
+#endif
+}
+
+bool KepecsWheel::isValidBatteryVoltage(float voltage) const
+{
+    return !isnan(voltage) && voltage >= 2.0f && voltage <= 5.0f;
+}
+
+void KepecsWheel::wakeBatteryMonitor()
+{
+    if (!_isBatteryMonitorInitialized)
+    {
+        return;
+    }
+    _batteryMonitor.sleep(false);
+    _batteryMonitor.wake();
+}
+
+bool KepecsWheel::beginBatteryMonitor()
+{
+    if (!_batteryMonitor.begin(&Wire))
+    {
+        Serial.println("  Battery: failed to begin()");
+        _isBatteryMonitorInitialized = false;
+        return false;
+    }
+
+    Serial.println("  Battery: begin() OK");
+    _isBatteryMonitorInitialized = true;
+    return sampleBattery();
+}
+
+bool KepecsWheel::sampleBattery()
+{
+    _batteryReadingValid = false;
+    _lastBatteryVoltage = NAN;
+    _lastBatteryPercent = NAN;
+
+    if (!_isBatteryMonitorInitialized)
+    {
+        return false;
+    }
+
+    wakeBatteryMonitor();
+
+    const uint8_t MAX_RETRIES = 10;
+    for (uint8_t retries = 0; retries < MAX_RETRIES; retries++)
+    {
+        delay(1);
+        float voltage = _batteryMonitor.cellVoltage();
+        float percent = _batteryMonitor.cellPercent();
+        Serial.printf("  Battery init - attempt %d: %.2fV\n", retries + 1, voltage);
+
+        if (isValidBatteryVoltage(voltage))
+        {
+            _lastBatteryVoltage = voltage;
+            if (!isnan(percent))
+            {
+                if (percent < 0.0f)
+                {
+                    percent = 0.0f;
+                }
+                if (percent > 100.0f)
+                {
+                    percent = 100.0f;
+                }
+                _lastBatteryPercent = percent;
+            }
+            _batteryReadingValid = true;
+            return true;
+        }
+    }
+
+    Serial.println("  Battery: no valid voltage reading");
+    return false;
+}
+
+void KepecsWheel::evaluatePowerGate()
+{
+    if (!_batteryReadingValid)
+    {
+        // An unreadable gauge blocks storage for this wake, but does not latch
+        // the low-battery warning or require recovery to 4.00 V.
+        _powerSafeForStorage = false;
+        _lowBatteryHold = _lowBatteryWarning;
+        Serial.println("Power gate: unsafe (battery voltage unknown)");
+        return;
+    }
+
+    if (_lowBatteryWarning || _lowBatteryHold)
+    {
+        if (_lastBatteryVoltage >= kBatteryRecoverVolts)
+        {
+            _lowBatteryHold = false;
+            _lowBatteryWarning = false;
+            _powerSafeForStorage = true;
+            Serial.printf("Power gate: recovered (%.2fV >= %.2fV)\n",
+                          _lastBatteryVoltage, kBatteryRecoverVolts);
+        }
+        else
+        {
+            if (_lastBatteryVoltage <= kBatteryTripVolts)
+            {
+                _lowBatteryWarning = true;
+            }
+            _lowBatteryHold = true;
+            _powerSafeForStorage = false;
+            Serial.printf("Power gate: hold (%.2fV < %.2fV recover)\n",
+                          _lastBatteryVoltage, kBatteryRecoverVolts);
+        }
+        return;
+    }
+
+    if (_lastBatteryVoltage <= kBatteryTripVolts)
+    {
+        _lowBatteryHold = true;
+        _lowBatteryWarning = true;
+        _powerSafeForStorage = false;
+        Serial.printf("Power gate: trip (%.2fV <= %.2fV)\n",
+                      _lastBatteryVoltage, kBatteryTripVolts);
+        return;
+    }
+
+    _powerSafeForStorage = true;
+    Serial.printf("Power gate: safe (%.2fV)\n", _lastBatteryVoltage);
+}
+
+void KepecsWheel::unmountSD()
+{
+    if (_isSDInitialized)
+    {
+        SD.end();
+        SPI.end();
+        _isSDInitialized = false;
+    }
+}
+
 bool KepecsWheel::begin()
 {
     esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
+    esp_reset_reason_t reset_reason = esp_reset_reason();
     _isWakeFromSleep = (wakeup_reason == ESP_SLEEP_WAKEUP_TIMER);
     Serial.printf("Wakeup reason: %d\n", wakeup_reason);
+    Serial.printf("Reset reason: %d\n", reset_reason);
 
     // Reset counter on hard reset, increment on timer wakeup
     if (!_isWakeFromSleep)
@@ -45,12 +210,44 @@ bool KepecsWheel::begin()
 
     Serial.printf("Log count: %d\n", _logCount);
     pinMode(LED_BUILTIN, OUTPUT);
+#ifdef NEOPIXEL_POWER
+    // Release a hold left by the low-battery warning so the board's normal
+    // NeoPixel power state from startup is restored.
+    gpio_hold_dis((gpio_num_t)NEOPIXEL_POWER);
+    pinMode(NEOPIXEL_POWER, OUTPUT);
+    digitalWrite(NEOPIXEL_POWER, NEOPIXEL_POWER_ON);
+#endif
 
+    // Resolve CS before any later Hublink construction, even if SD stays unmounted.
+    updateSDCSPin();
+
+    // Set appropriate ULP sensor pin based on RTC type
+    if (_rtcType == RTCType::DS3231)
+    {
+        _ulp.setSensorPin(GPIO_NUM_16); // v2 DS3231 board uses GPIO16/A2
+    }
+    else
+    {
+        _ulp.setSensorPin(GPIO_NUM_18); // v1 PCF8523 board uses GPIO18
+    }
+
+    enableI2CPower();
     Wire.begin();
     delay(10); // Give I2C time to stabilize
 
-    // Update SD_CS pin based on RTC type
-    updateSDCSPin();
+    // Sample the gauge before touching SD so a collapsing rail cannot brown out mid-write.
+    beginBatteryMonitor();
+    evaluatePowerGate();
+    if (!_powerSafeForStorage)
+    {
+        _beginFailed = true;
+        allInitialized = false;
+        _isSDInitialized = false;
+        _isRTCInitialized = false;
+        Serial.println("Skipping SD/RTC init: power unsafe for storage");
+        Serial.println("RTC time: unavailable (RTC not initialized)");
+        return false;
+    }
 
     // Now initialize SD with the correct CS pin
     SPI.begin(SCK, MISO, MOSI, _sdCSPin);
@@ -68,58 +265,27 @@ bool KepecsWheel::begin()
     // Initialize RTC based on type
     Serial.printf("  RTC: Initializing %s\n", (_rtcType == RTCType::DS3231) ? "DS3231" : "PCF8523");
     _isRTCInitialized = _rtc.begin(_rtcType);
-
-    // Set appropriate ULP sensor pin based on RTC type
-    if (_rtcType == RTCType::DS3231)
+    if (_isRTCInitialized)
     {
-        _ulp.setSensorPin(GPIO_NUM_16); // v2 DS3231 board uses GPIO16/A2
+        DateTime rtcNow = _rtc.now();
+        Serial.printf("RTC time: %04d-%02d-%02d %02d:%02d:%02d\n",
+                      rtcNow.year(), rtcNow.month(), rtcNow.day(),
+                      rtcNow.hour(), rtcNow.minute(), rtcNow.second());
     }
     else
     {
-        _ulp.setSensorPin(GPIO_NUM_18); // v1 PCF8523 board uses GPIO18
+        Serial.println("RTC time: unavailable (RTC initialization failed)");
     }
 
-    // Initialize battery monitor with detailed debug
-    if (!_batteryMonitor.begin(&Wire))
-    {
-        Serial.println("  Battery: failed to begin()");
-        _isBatteryMonitorInitialized = false;
-    }
-    else
-    {
-        Serial.println("  Battery: begin() OK");
-        _isBatteryMonitorInitialized = true;
-
-        // Replace single delay with retry loop
-        const uint8_t MAX_RETRIES = 10;
-        uint8_t retries = 0;
-        float voltage = 0;
-
-        while (retries < MAX_RETRIES)
-        {
-            delay(1); // Shorter delay between attempts
-            voltage = _batteryMonitor.cellVoltage();
-            Serial.printf("  Battery init - attempt %d: %.2fV\n", retries + 1, voltage);
-
-            if (voltage > 0 && !isnan(voltage))
-            {
-                break; // Valid reading obtained
-            }
-            retries++;
-        }
-    }
-
-    allInitialized = _isSDInitialized && _isRTCInitialized && _isBatteryMonitorInitialized;
+    allInitialized = _isSDInitialized && _isRTCInitialized;
+    _beginFailed = !allInitialized;
     if (!allInitialized)
     {
-        _beginFailed = true;
         Serial.print("Failure reason: ");
         if (!_isSDInitialized)
             Serial.println("SD Card");
         if (!_isRTCInitialized)
             Serial.println("RTC");
-        if (!_isBatteryMonitorInitialized)
-            Serial.println("Battery Monitor");
     }
     return allInitialized;
 }
@@ -131,6 +297,12 @@ bool KepecsWheel::reinit()
 
 bool KepecsWheel::logData()
 {
+    if (!_powerSafeForStorage || !_isSDInitialized)
+    {
+        Serial.println("Power or SD not safe, skipping data logging");
+        return false;
+    }
+
     // Only log data if we woke from sleep
     if (!_isWakeFromSleep)
     {
@@ -170,7 +342,12 @@ bool KepecsWheel::logData()
              now.hour(), now.minute(), now.second());
 
     char voltageStr[8];
-    snprintf(voltageStr, sizeof(voltageStr), "%.2f", getBatteryVoltage());
+    float voltage = getBatteryVoltage();
+    if (!isValidBatteryVoltage(voltage))
+    {
+        voltage = _lastBatteryVoltage;
+    }
+    snprintf(voltageStr, sizeof(voltageStr), "%.2f", voltage);
 
     String dataString = "";
     dataString = String(datetime) + "," + String(voltageStr) + "," + String((int)(_ulp.getEdgeCount() / 2));
@@ -185,9 +362,53 @@ bool KepecsWheel::logData()
     return success;
 }
 
+void KepecsWheel::turnOffNeoPixel()
+{
+    _pixel.clear();
+    _pixel.show();
+#ifdef NEOPIXEL_POWER
+    gpio_hold_dis((gpio_num_t)NEOPIXEL_POWER);
+    pinMode(NEOPIXEL_POWER, OUTPUT);
+    digitalWrite(NEOPIXEL_POWER, !NEOPIXEL_POWER_ON);
+    gpio_hold_en((gpio_num_t)NEOPIXEL_POWER);
+    gpio_deep_sleep_hold_en();
+#endif
+}
+
+void KepecsWheel::flashLowBatteryWarning()
+{
+#ifdef NEOPIXEL_POWER
+    gpio_hold_dis((gpio_num_t)NEOPIXEL_POWER);
+    pinMode(NEOPIXEL_POWER, OUTPUT);
+    digitalWrite(NEOPIXEL_POWER, NEOPIXEL_POWER_ON);
+    delay(5);
+#endif
+    _pixel.begin();
+    _pixel.setBrightness(20);
+    _pixel.setPixelColor(0, _pixel.Color(255, 0, 0));
+    _pixel.show();
+    delay(150);
+    turnOffNeoPixel();
+    Serial.println("Low-battery warning: red NeoPixel flash");
+}
+
+void KepecsWheel::sleepForPowerRetry()
+{
+    if (_lowBatteryWarning)
+    {
+        flashLowBatteryWarning();
+        Serial.printf("Low-battery warning sleep: %d s (no SD/BLE)\n", kLowBatteryWarningSleepSeconds);
+        sleep(kLowBatteryWarningSleepSeconds);
+    }
+
+    Serial.printf("Low-battery retry sleep: %d s (no SD/BLE)\n", kPowerRetrySleepSeconds);
+    sleep(kPowerRetrySleepSeconds);
+}
+
 void KepecsWheel::sleep(int seconds)
 {
     digitalWrite(LED_BUILTIN, LOW);
+    unmountSD();
     if (_isBatteryMonitorInitialized)
     {
         _batteryMonitor.enableSleep(true); // Enable sleep capability
@@ -273,10 +494,41 @@ bool KepecsWheel::shouldSync(int sleepSeconds, int syncMinutes)
 
 float KepecsWheel::getBatteryVoltage()
 {
-    return _batteryMonitor.cellVoltage();
+    if (!_isBatteryMonitorInitialized)
+    {
+        return _lastBatteryVoltage;
+    }
+    wakeBatteryMonitor();
+    float voltage = _batteryMonitor.cellVoltage();
+    if (isValidBatteryVoltage(voltage))
+    {
+        _lastBatteryVoltage = voltage;
+        _batteryReadingValid = true;
+        return voltage;
+    }
+    return _lastBatteryVoltage;
 }
 
 float KepecsWheel::getBatteryPercent()
 {
-    return _batteryMonitor.cellPercent();
+    if (!_isBatteryMonitorInitialized)
+    {
+        return _lastBatteryPercent;
+    }
+    wakeBatteryMonitor();
+    float percent = _batteryMonitor.cellPercent();
+    if (isnan(percent))
+    {
+        return _lastBatteryPercent;
+    }
+    if (percent < 0.0f)
+    {
+        percent = 0.0f;
+    }
+    if (percent > 100.0f)
+    {
+        percent = 100.0f;
+    }
+    _lastBatteryPercent = percent;
+    return percent;
 }

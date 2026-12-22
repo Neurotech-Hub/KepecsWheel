@@ -1,4 +1,6 @@
 #include "RTCManager.h"
+#include <esp_sleep.h>
+#include <esp_system.h>
 
 const char *RTCManager::_daysOfWeek[] = {
     "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
@@ -51,9 +53,12 @@ bool RTCManager::begin(RTCType type)
         return false;
     }
 
-    // Only check for new compilation on hard reset
+    // Only check for new compilation on hard reset. Deep sleep reports
+    // ESP_RST_DEEPSLEEP, not the timer wakeup-cause enum.
     esp_reset_reason_t reset_reason = esp_reset_reason();
-    bool isWakeFromSleep = (reset_reason == ESP_SLEEP_WAKEUP_TIMER);
+    esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
+    bool isWakeFromSleep = (wakeup_reason == ESP_SLEEP_WAKEUP_TIMER) ||
+                           (reset_reason == ESP_RST_DEEPSLEEP);
 
     if (!isWakeFromSleep && isNewCompilation())
     {

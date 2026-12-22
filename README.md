@@ -39,6 +39,19 @@ If you wish to modify the sketch itself, it is highly recommended to become a co
 
 The initial RTC setting is done by checking the compile time of the sketch. This may require clearing the Arduino cache before compiling. For example, on MacOS, this can be done by running `sudo rm -rf ~/Library/Caches/arduino/sketches` (or removing it manually). See below for details on Hublink RTC syncing.
 
+## Power and brownout behavior
+
+KepecsWheel runs on an Adafruit ESP32-S3 Feather, which uses a 3.3 V regulator and has no battery booster. SD access and Hublink BLE sync happen only after the MAX17048 reports a safe cell voltage.
+
+- Enter the low-battery warning at **3.60 V** or below. An unreadable gauge also blocks SD and BLE, without showing the warning.
+- Stay in the low-battery hold until the cell reaches **4.00 V** or above.
+- While the low-battery warning is active, the red NeoPixel flashes briefly, then the device deep-sleeps for **5 seconds** and checks the gauge again. SD stays unmounted and BLE stays off.
+- If the gauge reading is unknown, the device deep-sleeps for **60 seconds** and checks again.
+- After a failed SD/RTC init, the device also deep-sleeps and retries instead of spinning awake.
+- USB charging uses the same retry path: a later wake can resume logging once the cell is back above the recover voltage.
+
+Serial at 115200 prints the reset reason, wakeup cause, and power-gate result. `Reset reason` matching `ESP_RST_BROWNOUT` indicates a brownout reboot. CSV columns, filenames, and `meta.json` keys are unchanged. Skipped low-battery cycles omit a row.
+
 ## Data Format
 
 The data is logged in a CSV file with the following format:
@@ -73,7 +86,7 @@ The CSV file is named as "WHEEL_YYYYMMDD_HHMMSS.csv", where `YYYYMMDD` is the da
     "disable": false
   },
   "wheel": {
-    "sleep_time_seconds": 60,
+    "sleep_time_seconds": 300,
     "sync_every_minutes": 360,
     "sync_for_seconds": 30
   },
@@ -84,7 +97,7 @@ The CSV file is named as "WHEEL_YYYYMMDD_HHMMSS.csv", where `YYYYMMDD` is the da
   },
   "experimenter": {
     "name": "john_doe"
-  }
+  },
 }
 ```
 
