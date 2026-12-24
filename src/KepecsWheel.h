@@ -37,6 +37,13 @@ public:
     float getBatteryPercent();
     bool powerSafeForStorage() const { return _powerSafeForStorage; }
     bool isLowBatteryHold() const { return _lowBatteryHold; }
+    bool readyToLog();
+    void haltGoNoGo();
+    void pulseGoNoGo();
+    void blinkReady();
+    void showUsbWait();
+    void endUsbWait();
+    bool rtcNeedsSet();
 
 private:
     const char *CSV_HEADER = "datetime,battery_voltage,count";
@@ -53,7 +60,9 @@ private:
     void wakeBatteryMonitor();
     void unmountSD();
     void flashLowBatteryWarning();
+    void enableNeoPixelPower();
     void turnOffNeoPixel();
+    bool sdCardWritable();
 
     RTC_DATA_ATTR static uint32_t _logCount;     // Persists in RTC memory
     RTC_DATA_ATTR static bool _lowBatteryHold;   // Persists across deep sleep
@@ -72,6 +81,7 @@ private:
     bool _isBatteryMonitorInitialized;
     bool _powerSafeForStorage = false;
     bool _batteryReadingValid = false;
+    bool _sdWriteOk = false;
     float _lastBatteryVoltage = NAN;
     float _lastBatteryPercent = NAN;
 };

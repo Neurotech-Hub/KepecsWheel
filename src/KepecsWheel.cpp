@@ -19,6 +19,7 @@ uint8_t SD_CS = 10; // Default to 10, will be updated based on RTC type
 #define DS3231_TEMP_REG 0x11
 
 KepecsWheel::KepecsWheel(uint8_t wheelType)
+    : _pixel(1, PIN_NEOPIXEL, NEO_GRB + NEO_KHZ800)
 {
     // Set RTC type based on wheel type
     _rtcType = (wheelType == 2) ? RTCType::DS3231 : RTCType::PCF8523;
@@ -27,9 +28,6 @@ KepecsWheel::KepecsWheel(uint8_t wheelType)
     _isSDInitialized = false;
     allInitialized = false;
     _isBatteryMonitorInitialized = false;
-    _pixel.updateLength(1);
-    _pixel.updateType(NEO_GRB + NEO_KHZ800);
-    _pixel.setPin(PIN_NEOPIXEL);
 }
 
 void KepecsWheel::updateSDCSPin()
@@ -210,13 +208,11 @@ bool KepecsWheel::begin()
 
     Serial.printf("Log count: %d\n", _logCount);
     pinMode(LED_BUILTIN, OUTPUT);
-#ifdef NEOPIXEL_POWER
-    // Release a hold left by the low-battery warning so the board's normal
-    // NeoPixel power state from startup is restored.
-    gpio_hold_dis((gpio_num_t)NEOPIXEL_POWER);
-    pinMode(NEOPIXEL_POWER, OUTPUT);
-    digitalWrite(NEOPIXEL_POWER, NEOPIXEL_POWER_ON);
-#endif
+    enableNeoPixelPower();
+    _pixel.begin();
+    _pixel.setBrightness(80);
+    _pixel.clear();
+    _pixel.show();
 
     // Resolve CS before any later Hublink construction, even if SD stays unmounted.
     updateSDCSPin();
@@ -255,11 +251,21 @@ bool KepecsWheel::begin()
     {
         Serial.println("SD Card initialized.");
         _isSDInitialized = true;
+        _sdWriteOk = sdCardWritable();
+        if (_sdWriteOk)
+        {
+            Serial.println("SD Card write check passed.");
+        }
+        else
+        {
+            Serial.println("SD Card write check failed.");
+        }
     }
     else
     {
         Serial.println("SD Card initialization failed.");
         _isSDInitialized = false;
+        _sdWriteOk = false;
     }
 
     // Initialize RTC based on type
@@ -293,6 +299,118 @@ bool KepecsWheel::begin()
 bool KepecsWheel::reinit()
 {
     return _isWakeFromSleep || _beginFailed;
+}
+
+bool KepecsWheel::sdCardWritable()
+{
+    const char *probePath = "/.kepecs_write_test";
+    if (SD.exists(probePath))
+    {
+        SD.remove(probePath);
+    }
+
+    File probe = SD.open(probePath, FILE_WRITE);
+    if (!probe)
+    {
+        return false;
+    }
+
+    bool wrote = probe.println("ok") > 0;
+    probe.close();
+    SD.remove(probePath);
+    return wrote;
+}
+
+bool KepecsWheel::readyToLog()
+{
+    bool ready = true;
+
+    if (!_batteryReadingValid)
+    {
+        Serial.println("Go/no-go: failed voltage reading");
+        ready = false;
+    }
+    else if (!_powerSafeForStorage)
+    {
+        Serial.printf("Go/no-go: low battery (%.2fV)\n", _lastBatteryVoltage);
+        ready = false;
+    }
+
+    if (!_isSDInitialized)
+    {
+        Serial.println("Go/no-go: SD card not available");
+        ready = false;
+    }
+    else if (!_sdWriteOk)
+    {
+        Serial.println("Go/no-go: SD card cannot be written");
+        ready = false;
+    }
+
+    if (!_isRTCInitialized)
+    {
+        Serial.println("Go/no-go: RTC not available");
+        ready = false;
+    }
+    else if (rtcNeedsSet())
+    {
+        Serial.println("Go/no-go: RTC time is not set");
+        ready = false;
+    }
+
+    if (ready)
+    {
+        Serial.println("Go/no-go: passed");
+    }
+    return ready;
+}
+
+void KepecsWheel::enableNeoPixelPower()
+{
+#ifdef NEOPIXEL_POWER
+    gpio_hold_dis((gpio_num_t)NEOPIXEL_POWER);
+    pinMode(NEOPIXEL_POWER, OUTPUT);
+    digitalWrite(NEOPIXEL_POWER, NEOPIXEL_POWER_ON);
+    delay(10);
+#endif
+}
+
+void KepecsWheel::pulseGoNoGo()
+{
+    enableNeoPixelPower();
+    _pixel.setBrightness(80);
+    _pixel.setPixelColor(0, _pixel.Color(255, 0, 0));
+    _pixel.show();
+    delay(400);
+    _pixel.setPixelColor(0, _pixel.Color(0, 255, 0));
+    _pixel.show();
+    delay(400);
+}
+
+void KepecsWheel::haltGoNoGo()
+{
+    Serial.println("Go/no-go failed. Halting with red/green NeoPixel blink.");
+    while (true)
+    {
+        pulseGoNoGo();
+    }
+}
+
+bool KepecsWheel::rtcNeedsSet()
+{
+    if (!_isRTCInitialized)
+    {
+        return true;
+    }
+    if (_rtc.lostPower())
+    {
+        return true;
+    }
+
+    DateTime rtcNow = _rtc.now();
+    return rtcNow.year() < 2020 || rtcNow.year() > 2099 ||
+           rtcNow.month() < 1 || rtcNow.month() > 12 ||
+           rtcNow.day() < 1 || rtcNow.day() > 31;
 }
 
 bool KepecsWheel::logData()
@@ -362,6 +480,19 @@ bool KepecsWheel::logData()
     return success;
 }
 
+void KepecsWheel::showUsbWait()
+{
+    enableNeoPixelPower();
+    _pixel.setBrightness(80);
+    _pixel.setPixelColor(0, _pixel.Color(0, 0, 255));
+    _pixel.show();
+}
+
+void KepecsWheel::endUsbWait()
+{
+    turnOffNeoPixel();
+}
+
 void KepecsWheel::turnOffNeoPixel()
 {
     _pixel.clear();
@@ -377,13 +508,7 @@ void KepecsWheel::turnOffNeoPixel()
 
 void KepecsWheel::flashLowBatteryWarning()
 {
-#ifdef NEOPIXEL_POWER
-    gpio_hold_dis((gpio_num_t)NEOPIXEL_POWER);
-    pinMode(NEOPIXEL_POWER, OUTPUT);
-    digitalWrite(NEOPIXEL_POWER, NEOPIXEL_POWER_ON);
-    delay(5);
-#endif
-    _pixel.begin();
+    enableNeoPixelPower();
     _pixel.setBrightness(20);
     _pixel.setPixelColor(0, _pixel.Color(255, 0, 0));
     _pixel.show();
@@ -403,6 +528,25 @@ void KepecsWheel::sleepForPowerRetry()
 
     Serial.printf("Low-battery retry sleep: %d s (no SD/BLE)\n", kPowerRetrySleepSeconds);
     sleep(kPowerRetrySleepSeconds);
+}
+
+void KepecsWheel::blinkReady()
+{
+    enableNeoPixelPower();
+    _pixel.setBrightness(80);
+    Serial.println("Ready: 3 green NeoPixel blinks");
+
+    for (int i = 0; i < 3; i++)
+    {
+        _pixel.setPixelColor(0, _pixel.Color(0, 255, 0));
+        _pixel.show();
+        delay(200);
+        _pixel.clear();
+        _pixel.show();
+        delay(200);
+    }
+
+    turnOffNeoPixel();
 }
 
 void KepecsWheel::sleep(int seconds)

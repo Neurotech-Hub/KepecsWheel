@@ -18,6 +18,7 @@ public:
     // Basic RTC functions
     DateTime now();
     void serialPrintDateTime();
+    bool lostPower();
 
     // Time adjustment functions
     void adjustRTC(uint32_t timestamp);

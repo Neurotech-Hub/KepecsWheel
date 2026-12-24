@@ -37,20 +37,40 @@ If you wish to modify the sketch itself, it is highly recommended to become a co
 
 ### RTC Syncing
 
-The initial RTC setting is done by checking the compile time of the sketch. This may require clearing the Arduino cache before compiling. For example, on MacOS, this can be done by running `sudo rm -rf ~/Library/Caches/arduino/sketches` (or removing it manually). See below for details on Hublink RTC syncing.
+The RTC is not set from the sketch compile time. A valid RTC time is in **2020-2099**. If the RTC reports lost power, failed to initialize, or holds a time outside that range, `KepecsWheelBasic` waits for a USB time set before logging.
 
-## Power and brownout behavior
+Connect USB. When the sketch is waiting for serial input, the NeoPixel is blue. Send `RTC`, then send the time as `YYYY-MM-DD HH:MM:SS`. After a power-on with USB already connected, the sketch offers this prompt for 5 seconds. If the RTC still needs a set and USB is connected, the device stays blue until the time is accepted. A later Hublink sync can also set the RTC.
 
-KepecsWheel runs on an Adafruit ESP32-S3 Feather, which uses a 3.3 V regulator and has no battery booster. SD access and Hublink BLE sync happen only after the MAX17048 reports a safe cell voltage.
+## Error states and NeoPixel
 
-- Enter the low-battery warning at **3.60 V** or below. An unreadable gauge also blocks SD and BLE, without showing the warning.
-- Stay in the low-battery hold until the cell reaches **4.00 V** or above.
-- While the low-battery warning is active, the red NeoPixel flashes briefly, then the device deep-sleeps for **5 seconds** and checks the gauge again. SD stays unmounted and BLE stays off.
-- If the gauge reading is unknown, the device deep-sleeps for **60 seconds** and checks again.
-- After a failed SD/RTC init, the device also deep-sleeps and retries instead of spinning awake.
-- USB charging uses the same retry path: a later wake can resume logging once the cell is back above the recover voltage.
+KepecsWheel runs on an Adafruit ESP32-S3 Feather. SD access and Hublink BLE sync happen only after the MAX17048 reports a safe cell voltage. Before logging, every wake runs a go/no-go check.
 
-Serial at 115200 prints the reset reason, wakeup cause, and power-gate result. `Reset reason` matching `ESP_RST_BROWNOUT` indicates a brownout reboot. CSV columns, filenames, and `meta.json` keys are unchanged. Skipped low-battery cycles omit a row.
+The go/no-go check fails if any of these are true:
+
+- The battery voltage reading failed.
+- The cell is at or below **3.60 V**, or it has not yet recovered to **4.00 V** after a low-battery trip.
+- The SD card is missing, or the write check failed.
+- The RTC did not initialize.
+- The RTC time still needs to be set.
+
+On a failed check, `KepecsWheelBasic` stays awake and the NeoPixel blinks red/green until the problem is fixed and the device is reset. If the RTC time is the only missing piece and USB is connected, the NeoPixel stays blue while the sketch waits for `RTC` and a datetime.
+
+After a reset-button or power-on start, a passing check ends with **3 green NeoPixel blinks**, then deep sleep. Timer wakes skip those blinks. During a log, the red built-in LED flashes briefly. A power-on or reset boot skips the first log, so that red LED may stay dark on the first start.
+
+`KepecsWheelBasic` sets the CPU to 80 MHz before Hublink starts. CSV columns, filenames, and `meta.json` keys are unchanged.
+
+## Debugging
+
+1. Unplug USB before swapping a battery so the Feather actually powers off. If USB stays connected, the board can remain in deep sleep and show no LEDs.
+2. After a battery swap, or if the device looks idle, press **Reset** and watch the NeoPixel.
+3. After Reset, expect one of these:
+   - **3 green blinks**: checks passed; the device is ready and will sleep.
+   - **Blue**: USB is connected and the sketch is waiting for `RTC` input.
+   - **Red/green blink**: a go/no-go check failed, or the RTC needs a USB time set and USB is not connected.
+   - **No light**: connect USB serial at 115200 and press Reset again.
+4. Serial at 115200 prints the reset reason, wakeup cause, RTC time, power-gate result, and go/no-go result. `Reset reason` matching `ESP_RST_BROWNOUT` indicates a brownout reboot. Look for lines such as `Go/no-go: failed voltage reading`, `Go/no-go: low battery`, `Go/no-go: SD card not available`, `Go/no-go: SD card cannot be written`, `Go/no-go: RTC not available`, or `Go/no-go: RTC time is not set`.
+5. The sketch waits up to 2 seconds after boot for USB serial. If the port does not appear, hold **Boot**, tap **Reset**, then release **Boot**.
+6. To set the RTC, connect USB, wait for the blue NeoPixel, send `RTC`, then send `YYYY-MM-DD HH:MM:SS` with a year from 2020 to 2099.
 
 ## Data Format
 

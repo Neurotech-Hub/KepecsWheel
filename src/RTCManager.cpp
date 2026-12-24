@@ -53,28 +53,26 @@ bool RTCManager::begin(RTCType type)
         return false;
     }
 
-    // Only check for new compilation on hard reset. Deep sleep reports
-    // ESP_RST_DEEPSLEEP, not the timer wakeup-cause enum.
-    esp_reset_reason_t reset_reason = esp_reset_reason();
-    esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
-    bool isWakeFromSleep = (wakeup_reason == ESP_SLEEP_WAKEUP_TIMER) ||
-                           (reset_reason == ESP_RST_DEEPSLEEP);
-
-    if (!isWakeFromSleep && isNewCompilation())
-    {
-        updateRTC();
-        updateCompilationID();
-    }
-    else if ((type == RTCType::PCF8523 && _pcf8523->lostPower()) ||
-             (type == RTCType::DS3231 && _ds3231->lostPower()))
-    {
-        Serial.println("RTC lost power, updating time from compilation");
-        updateRTC();
-    }
-
     _isInitialized = true;
     _preferences.end();
     return true;
+}
+
+bool RTCManager::lostPower()
+{
+    if (!_isInitialized)
+    {
+        return true;
+    }
+    switch (_rtcType)
+    {
+    case RTCType::PCF8523:
+        return _pcf8523 && _pcf8523->lostPower();
+    case RTCType::DS3231:
+        return _ds3231 && _ds3231->lostPower();
+    default:
+        return true;
+    }
 }
 
 DateTime RTCManager::now()
